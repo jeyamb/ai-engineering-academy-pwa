@@ -1,0 +1,126 @@
+var e={day:32,phase:5,title:`Docker for AI Applications`,tagline:`Packaging an AI backend as a container image: layer caching, a non-root read-only runtime, health checks, resource limits, secrets as files, and how a container reaches a model server on the host.`,estimatedMinutes:130,objectives:[`Write a Dockerfile for a Python AI service that rebuilds quickly by ordering layers from least to most frequently changed.`,`Run the service as a non-root user with a read-only filesystem, a health check and CPU and memory limits.`,`Pass API keys as mounted secret files instead of environment variables or image contents, and keep them out of the build context.`,`Connect a container to a model server on the host and decide where the model itself should run.`,`Verify each of these properties with real commands instead of assuming them.`],introduction:`Phases 3 and 4 produced Python services that call a model: a RAG API, an agent gateway, an SRE agent. Each ran from a virtual environment on one laptop. To run the same code on a colleague's machine, a CI runner or a Kubernetes cluster (Day 35), you need a **container image**: the code, its exact dependencies and the command to start it, in one versioned artifact.
+
+Today you containerise a small **triage API** (FastAPI) that sends incident text to llama3.2 in Ollama and returns a severity as JSON. The model stays outside the container, in Ollama on the host, and the container reaches it over HTTP. This is the usual split: the application image is small and changes often, while the model server is large, needs the GPU, and changes rarely.
+
+Everything below was measured on the course laptop with Docker Desktop 29.9.3:
+
+- The image is **204 MB**. Its dependency layer is 20.9 MB.
+- The first build took **1 min 14 s**. Changing only application code and rebuilding took **10.9 s**, because the pip layer came from the cache.
+- The container runs as **uid 10001**, cannot write to its own code directory, and used **40.7 MiB of its 512 MiB limit**.
+- The API key arrives as the file \`/run/secrets/anthropic_api_key\`. There are **zero** key variables in the container environment, and the image contains no secret at all.
+- A real request ("all replicas of the orders database are down") came back \`critical\` in 24.7 s, including the model load.`,whyItExists:`"It works on my machine" is a dependency problem. A Python AI service depends on a Python version, dozens of pinned packages, system libraries, environment variables and a start command. Containers package all of that into one image that runs the same way on any host with a container runtime. Images are also the unit that Kubernetes, cloud container services and CI pipelines deploy, version and roll back.
+
+AI services add their own pressures. Dependencies are large (PyTorch wheels alone are gigabytes), so build caching matters. They handle API keys worth real money, so secret handling matters. And a model process can use all the memory on a host, so resource limits matter too.`,problemItSolves:`- **Reproducibility:** pinned dependencies and the start command travel with the code.
+- **Fast iteration:** layer caching rebuilds only what changed, measured here as 10.9 s instead of 74 s.
+- **Least privilege:** a non-root user and a read-only filesystem limit what a compromised process can do.
+- **Secret hygiene:** keys are mounted at run time, never baked into an image layer or printed by \`docker inspect\`.
+- **Operability:** health checks and resource limits let the runtime restart unhealthy containers and stop one service from starving the others.`,internalWorking:"#### Images and layers\n\nAn image is a stack of read-only **layers**. Each Dockerfile instruction that changes files (`COPY`, `RUN`) creates a layer identified by a hash of its inputs. When you rebuild, BuildKit reuses a cached layer if the instruction and its inputs have not changed. **Once one layer misses the cache, every later layer is rebuilt.** That is why the Dockerfile copies `requirements.txt` and installs packages *before* copying the application code. Code changes many times a day, dependencies rarely.\n\n`docker history triage-api:1.0` shows the result: base image layers, then 12.3 kB (requirements.txt), 20.9 MB (pip install), 69.6 kB (user creation) and 16.4 kB (application code). Instructions such as `USER`, `EXPOSE` and `CMD` add metadata only (0 B).\n\n#### The build context and .dockerignore\n\n`docker build .` sends the directory to the builder as the **build context**. Anything in it can be copied into a layer by mistake, and a layer is permanent: deleting a file in a later layer does not remove it from the earlier one. `.dockerignore` excludes `.env`, `secrets/`, caches and virtual environments, so they can never reach the image.\n\n#### Containers at run time\n\nA container is the image plus a thin writable layer, run as an isolated process. It uses Linux namespaces for isolation and cgroups for limits. On Windows and macOS, Docker Desktop runs these in a small Linux VM. Useful run-time controls:\n\n- **USER:** run as an unprivileged user. Root inside a container is still root in the kernel's eyes.\n- **read_only + tmpfs:** the root filesystem cannot be modified, and only `/tmp` is writable (in memory).\n- **Resource limits:** cgroups cap CPU time and memory. A process that exceeds the memory limit is killed, not slowed.\n- **HEALTHCHECK:** the runtime runs a command periodically and marks the container `healthy` or `unhealthy`. Orchestrators use this (or their own probes) to restart or stop routing traffic.\n\n#### Secrets\n\nEnvironment variables are visible in `docker inspect`, in process listings, in crash dumps and to every library in the process. Compose and Kubernetes can instead **mount a secret as a file** (`/run/secrets/<name>`). The application reads the file at start-up. Code that also accepts an env var as a fallback works in both worlds.\n\n#### Reaching the model\n\nInside a container, `localhost` is the container itself. Docker Desktop provides `host.docker.internal` to reach services on the host, such as Ollama on port 11434. Running the model inside a container is also possible (Ollama and vLLM publish images), but it needs GPU access (`--gpus all` with the NVIDIA Container Toolkit) and image sizes of gigabytes. Day 34 covers dedicated model servers.",architecture:{overview:`The triage API in a container, talking to a model server on the host.`,diagram:`
+  build time                                   run time (docker compose up)
+  ──────────                                   ─────────────────────────────
+  Dockerfile + context (minus .dockerignore)   host 127.0.0.1:8000 ──> container :8000
+        │                                                         │  user app (uid 10001)
+        v                                                         │  / read-only, /tmp tmpfs
+  layers: python:3.12-slim                                        │  cpus 1.0, memory 512M
+          requirements.txt   12.3 kB                              │  /run/secrets/anthropic_api_key
+          pip install        20.9 MB  <- cached                   │  HEALTHCHECK GET /health
+          useradd            69.6 kB                              v
+          app/               16.4 kB  <- changes often      FastAPI /v1/triage
+        │                                                         │ HTTP
+        v                                                         v
+  image triage-api:1.0 (204 MB)               host.docker.internal:11434  Ollama + GPU (llama3.2)`,steps:[`The builder receives the build context, minus anything listed in .dockerignore.`,`Each instruction produces a cached layer; dependencies are installed before the code is copied.`,`Compose starts the container as an unprivileged user with a read-only root filesystem, resource limits and a mounted secret.`,`The API validates input, calls the model server on the host with a JSON schema, and returns structured output or a clear error.`,`The runtime runs the health check every 30 s and reports the container as healthy or unhealthy.`]},terminology:[{term:`Image`,definition:`A read-only, versioned stack of filesystem layers plus metadata (user, ports, start command).`},{term:`Layer`,definition:`The filesystem change made by one Dockerfile instruction, cached by a hash of its inputs.`},{term:`Build context`,definition:`The files sent to the builder; .dockerignore removes paths from it.`},{term:`Compose`,definition:`A YAML description of one or more services, their settings, networks and secrets, run with docker compose.`},{term:`cgroups`,definition:`The Linux kernel feature that enforces CPU and memory limits on a group of processes.`},{term:`Secret mount`,definition:`A secret delivered as a file inside the container (for example /run/secrets/name) instead of an environment variable.`},{term:`host.docker.internal`,definition:`A hostname that Docker Desktop resolves to the host machine from inside a container.`}],realWorldExamples:[`An LLM gateway shipped as an image to Kubernetes, with provider keys mounted from a secret store.`,`CI pipelines that build an image once per commit and deploy that same image to staging and production.`,`Model-serving images (Ollama, vLLM, Triton) run with GPU access next to small application containers.`,`Data-processing workers packaged with pinned embedding libraries so every worker produces identical vectors.`],cppBridge:`A Dockerfile behaves much like a build system you already know:
+
+- **Layer caching is incremental compilation.** Like a translation unit that recompiles only when its inputs change, a layer rebuilds only when its instruction or files change. Order matters for the same reason that a widely included header triggers a full rebuild: anything that changes early invalidates everything after it.
+- **The build context is the set of files the build can see.** Just as a stray file in an include path can change a build, a stray \`.env\` in the context can be copied into an image. \`.dockerignore\` is the guard.
+- **Multi-stage builds (next exercise) separate a toolchain from the output.** A C++ service is often compiled in a stage with compilers and headers, and only the binary and its runtime libraries are copied to a small final stage, which is the same idea as shipping a release build without the SDK.
+- **Resource limits are like a hard budget for an allocator.** Exceeding the memory limit ends the process (the kernel's OOM killer), so size limits from measurements, as you would size a fixed memory pool.
+- **Non-root plus read-only** is the container version of least privilege and const-correctness: the process cannot change what it should not change.`,implementation:'Containerise the triage API:\n\n1. Start Docker Desktop and make sure Ollama is running on the host with `llama3.2` pulled.\n2. Create `app/main.py`, `requirements.txt` (pinned versions), `Dockerfile`, `.dockerignore` and `compose.yaml` as shown below.\n3. Create `secrets/anthropic_api_key.txt` with a dummy value. The API never sends it anywhere here; it only reports whether a key is configured.\n4. Run `docker compose up -d --build`, then `docker compose ps` until the status shows `(healthy)`.\n5. Test it: `curl localhost:8000/health`, then POST `{"text": "all replicas of the orders database are down"}` to `/v1/triage`.\n6. Verify the security properties: `docker compose exec triage-api id`, `touch /srv/x` (must fail), `env | grep -ci anthropic` (must print 0), and `docker stats --no-stream`.\n7. Change one line in `app/main.py`, rebuild, and watch the pip layer report `CACHED`.\n8. Clean up with `docker compose down`.',codeExamples:[{id:`dockerfile`,title:`Dockerfile — cached dependencies, non-root user, health check`,language:`dockerfile`,code:`# syntax=docker/dockerfile:1
+FROM python:3.12-slim AS base
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /srv
+
+# Dependencies first: this layer is cached until requirements.txt changes
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+# Application code, owned by an unprivileged user
+RUN useradd --create-home --uid 10001 app
+COPY --chown=app:app app/ ./app/
+USER app
+
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=3s --retries=3 \\
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]`,walkthrough:[{lines:`1-4`,text:`A slim official Python base. The environment variables stop .pyc files being written (the filesystem will be read-only), make logs appear immediately and keep the pip cache out of the image.`},{lines:`6-8`,text:`Copy only requirements.txt and install. This 20.9 MB layer is reused until the requirements change.`},{lines:`10-13`,text:`Create an unprivileged user, copy the code owned by that user, and switch to it for everything that runs later.`},{lines:`15-17`,text:`Document the port and define a health check that calls /health with the Python already in the image, so no curl is needed.`},{lines:`18`,text:`The start command in exec form, so uvicorn is PID 1 and receives stop signals directly.`}],runNote:"Real run (Docker Desktop 29.9.3, Windows 11). First `docker compose build`: 1 min 14 s, image triage-api:1.0 = 204 MB. After editing app/main.py, the rebuild took 10.9 s and BuildKit reported the `pip install` step as CACHED. `docker history` layer sizes: requirements.txt 12.3 kB, pip install 20.9 MB, useradd 69.6 kB, app/ 16.4 kB, USER/EXPOSE/HEALTHCHECK/CMD 0 B."},{id:`compose`,title:`compose.yaml — limits, read-only filesystem and a secret file`,language:`yaml`,code:`services:
+  triage-api:
+    build: .
+    image: triage-api:1.0
+    ports:
+      - "127.0.0.1:8000:8000"          # reachable from this machine only
+    environment:
+      LLM_PROVIDER: ollama
+      LLM_MODEL: llama3.2
+      OLLAMA_URL: http://host.docker.internal:11434
+    secrets:
+      - anthropic_api_key              # mounted at /run/secrets/anthropic_api_key
+    read_only: true
+    tmpfs:
+      - /tmp
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    restart: unless-stopped
+
+secrets:
+  anthropic_api_key:
+    file: ./secrets/anthropic_api_key.txt`,walkthrough:[{lines:`3-6`,text:`Build the image from this directory, tag it, and publish port 8000 on 127.0.0.1 only, so other machines on the network cannot reach it.`},{lines:`7-10`,text:`Non-secret configuration as environment variables: which provider and model to use and where the model server is.`},{lines:`11-12`,text:`The API key is mounted as a file instead of an environment variable.`},{lines:`13-15`,text:`Read-only root filesystem with an in-memory /tmp for the rare library that needs scratch space.`},{lines:`16-21`,text:`cgroup limits of one CPU and 512 MiB of memory, and automatic restart unless someone stopped the container on purpose.`},{lines:`23-25`,text:`The secret's source file on the host. It lives in secrets/, which .dockerignore keeps out of the build context.`}],runNote:'Real run: `docker compose up -d` → container d32-triage-api-1 reached "Up About a minute (healthy)". `id` inside it → uid=10001(app). `touch /srv/x` → "Read-only file system", while writing to /tmp worked. `ls /run/secrets` → anthropic_api_key; `env | grep -ci anthropic` → 0. A plain `docker run triage-api:1.0` has no /run/secrets at all, and its /srv contains only app/ and requirements.txt, so the secret is not in the image. `docker stats`: 40.74 MiB / 512 MiB.'},{id:`triage-api`,title:`app/main.py — the AI backend, configured from the environment`,language:`python`,code:`"""A small AI backend: severity triage via a configurable LLM provider. All configuration from the environment."""
+import json
+import os
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+PROVIDER = os.environ.get("LLM_PROVIDER", "ollama")
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://host.docker.internal:11434")
+MODEL = os.environ.get("LLM_MODEL", "llama3.2")
+SCHEMA = {"type": "object", "required": ["severity", "reason"],
+          "properties": {"severity": {"type": "string", "enum": ["info", "warning", "critical"]},
+                         "reason": {"type": "string"}}}
+
+app = FastAPI()
+
+
+def secret(name: str) -> str | None:
+    """Read a secret from a mounted file (Docker/Kubernetes secrets), falling back to an env var."""
+    path = Path(os.environ.get(f"{name}_FILE", f"/run/secrets/{name.lower()}"))
+    if path.is_file():
+        return path.read_text().strip()
+    return os.environ.get(name)
+
+
+class TriageIn(BaseModel):
+    text: str = Field(min_length=3, max_length=2000)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "provider": PROVIDER, "model": MODEL,
+            "claude_key_configured": secret("ANTHROPIC_API_KEY") is not None}   # never return the value
+
+
+@app.post("/v1/triage")
+def triage(body: TriageIn):
+    prompt = f"Classify the severity of this incident and give a short reason: {body.text}"
+    if PROVIDER != "ollama":
+        raise HTTPException(501, f"provider {PROVIDER} is not enabled in this image")
+    try:
+        r = httpx.post(f"{OLLAMA_URL}/api/generate", timeout=120, json={
+            "model": MODEL, "prompt": prompt, "stream": False, "format": SCHEMA,
+            "options": {"temperature": 0, "num_predict": 120}})
+        r.raise_for_status()
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"model backend unavailable: {type(e).__name__}") from e
+    return json.loads(r.json()["response"])`,walkthrough:[{lines:`10-15`,text:`Provider, model and model-server URL come from the environment, with defaults for Docker Desktop. A JSON schema limits the severity to three values.`},{lines:`20-25`,text:`secret() reads a mounted secret file first (or a path given in NAME_FILE) and falls back to an environment variable, so the same code runs in Compose, Kubernetes and a local shell.`},{lines:`28-29`,text:`Input validation: requests with fewer than 3 or more than 2,000 characters are rejected with 422 before any model call.`},{lines:`32-35`,text:`The health endpoint reports configuration, including whether a key is present, but never the key itself.`},{lines:`38-50`,text:`The triage call uses Ollama structured output with temperature 0. Backend failures become a clear 502 instead of an unhandled exception, and a provider that is not built in returns 501.`}],runNote:'Real runs: `/health` → {"status":"ok","provider":"ollama","model":"llama3.2","claude_key_configured":true}. POST "all replicas of the orders database are down" → severity "critical" in 24.7 s (the first request also loaded the model). POST {"text":"x"} → 422. With OLLAMA_URL pointing at a closed port → 502 {"detail":"model backend unavailable: ConnectError"}. With LLM_PROVIDER=claude → 501 {"detail":"provider claude is not enabled in this image"}, and /health showed claude_key_configured false, because a plain `docker run` mounts no secret.'}],exercises:[{title:`Break the cache on purpose`,level:`beginner`,task:"Move `COPY app/ ./app/` above the pip install step, change one line of code and rebuild. Compare the build time with the cached rebuild.",solution:`Every code change now invalidates the pip layer, so each rebuild reinstalls all packages (most of the first build's 74 s here) instead of taking about 11 s. Keep rarely changing inputs early in the Dockerfile.`},{title:`Find the leak`,level:`intermediate`,task:"Temporarily delete `secrets/` from .dockerignore and add `COPY . .` to the Dockerfile. Build, then run `docker run --rm triage-api:1.0 ls -R /srv`. Restore both files afterwards.",solution:`The dummy key file appears in the image, in a layer that anyone who can pull the image can read, even if a later layer deletes it. Exclude secrets from the context and copy only the directories the app needs.`},{title:`Memory limit in practice`,level:`intermediate`,task:'Lower the memory limit to 64M, start the stack, send a few requests and watch `docker stats` and `docker inspect --format "{{.State.OOMKilled}}"`. Then set a limit based on measurement.',solution:`This service idles at about 41 MiB, so 64M leaves little headroom and a spike can get the process killed (OOMKilled true, then restarted). Measure peak usage under realistic load and add a margin. Never set limits without measuring.`},{title:`Multi-stage build`,level:`advanced`,task:"Add a builder stage that creates wheels with `pip wheel -r requirements.txt -w /wheels`, and a final stage that installs only from /wheels with `--no-index`. Compare image size and build behaviour.",solution:`The final image no longer needs network access to install, and any compilers used in the builder stay out of it. For pure-Python wheels the size gain is small. It matters for packages that compile native code, which need build tools only in the builder.`}],commonMistakes:[`Copying all the code before installing dependencies, so every code change reinstalls every package.`,`Putting API keys in ENV lines, build arguments or copied .env files, where they stay in image layers and in docker inspect output.`,`Running as root because it is the default.`,`Publishing ports on 0.0.0.0 on a laptop or server without meaning to expose the service.`,`Using localhost inside a container to reach a service on the host.`,`Unpinned dependencies, so two builds of the same commit produce different images.`,`Baking multi-gigabyte model weights into the application image instead of mounting or serving them separately.`],industryUseCases:[`Packaging LLM gateways, RAG APIs and agent workers for Kubernetes and cloud container services.`,`Reproducible evaluation runs where the exact image tag is recorded with each result.`,`Model-serving containers with GPU access next to lightweight application containers.`,`Local development stacks (API, vector database, model server) described in one compose file.`],interviewQuestions:[{question:`Why do you copy requirements.txt and install before copying the application code?`,answer:`Layers are cached by their inputs, and a cache miss rebuilds every later layer. Dependencies change rarely and code changes often, so installing first lets code-only changes reuse the expensive dependency layer. Here a rebuild took 10.9 s instead of 74 s.`},{question:`How should an AI service in a container receive its API key?`,answer:`As a mounted secret file (Docker or Kubernetes secrets) read at start-up, or from a secret manager. Never as an image layer or build argument, and preferably not as a plain environment variable, which shows up in inspect output and process dumps. Keep secret files out of the build context with .dockerignore.`},{question:`A container cannot reach Ollama at localhost:11434. Why?`,answer:`Inside the container, localhost is the container itself. Use host.docker.internal on Docker Desktop (or a host gateway mapping on Linux), or run the model server as another service on the same Compose network and use its service name.`},{question:`Should the model weights be inside the application image?`,answer:`Usually not. Weights are gigabytes, change rarely and need a GPU. Serve them from a dedicated model server or mount them from a volume, and keep the application image small so it builds and deploys quickly.`}],checkpoint:[`Can you explain layer caching and order a Dockerfile to make it effective?`,`Can you run a container as non-root with a read-only filesystem, and prove it with commands?`,`Can you deliver a secret as a file and show that it is neither in the image nor in the environment?`,`Can you connect a container to a model server on the host?`],summary:[`A container image packages code, pinned dependencies and the start command into one deployable artifact.`,`Order layers from least to most frequently changed. Here, rebuilds fell from 74 s to 10.9 s.`,`Run as a non-root user with a read-only filesystem, a health check and measured resource limits.`,`Mount secrets as files, keep them out of the build context, and verify that they are absent from the image and the environment.`,`Keep the model server separate from the small application image, and reach it over HTTP.`],resources:[{title:`Docker — Building best practices`,url:`https://docs.docker.com/build/building/best-practices/`},{title:`Docker — Build cache`,url:`https://docs.docker.com/build/cache/`},{title:`Docker — Dockerfile reference`,url:`https://docs.docker.com/reference/dockerfile/`},{title:`Docker Compose — Secrets`,url:`https://docs.docker.com/compose/how-tos/use-secrets/`},{title:`Compose file reference — services`,url:`https://docs.docker.com/reference/compose-file/services/`},{title:`FastAPI — FastAPI in containers`,url:`https://fastapi.tiangolo.com/deployment/docker/`}],versionNotes:['Measured with Docker Desktop 29.9.3 on Windows 11, python:3.12-slim, fastapi 0.162.5, uvicorn 0.54.0, httpx 0.29.0, pydantic 2.14.4 and Ollama 0.40.22 on the host. host.docker.internal is provided by Docker Desktop; on Linux Docker Engine, add `extra_hosts: ["host.docker.internal:host-gateway"]`.']};export{e as default};

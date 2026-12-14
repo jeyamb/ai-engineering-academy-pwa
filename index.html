@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>AI Engineering Learning Academy</title>
+    <meta name="description" content="A 50-day, offline-capable AI engineering curriculum for C++ and DevOps engineers: lessons, exercises, quizzes, notes and progress tracking." />
+    <meta name="theme-color" content="#4f46e5" />
+    <link rel="manifest" href="/ai-engineering-academy-pwa/manifest.json" />
+    <link rel="icon" type="image/svg+xml" href="/ai-engineering-academy-pwa/icons/icon.svg" />
+    <link rel="apple-touch-icon" href="/ai-engineering-academy-pwa/icons/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <script>
+      // Apply the saved theme before first paint to avoid a flash.
+      try {
+        var s = JSON.parse(localStorage.getItem('aiea:v1') || '{}').settings || {};
+        var t = s.theme || 'system';
+        var dark = t === 'dark' || (t === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        if (dark) document.documentElement.classList.add('dark');
+      } catch (e) {}
+    </script>
+    <script type="module" crossorigin src="/ai-engineering-academy-pwa/assets/index-D69hPDKR.js"></script>
+    <link rel="stylesheet" crossorigin href="/ai-engineering-academy-pwa/assets/index-BmS_HOn0.css">
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>This application needs JavaScript enabled.</noscript>
+  </body>
+</html>
